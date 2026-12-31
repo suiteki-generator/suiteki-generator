@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#0f1720">
+<title>冷や汗ジェネレーター</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;overscroll-behavior:none;background:#0f1720;color:#eaf4fb;
+  font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;-webkit-user-select:none;user-select:none}
+#app{position:fixed;top:0;left:0;right:0;height:100vh;height:100dvh;display:flex;flex-direction:column;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+header{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px}
+h1{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{font:inherit;font-size:14px;font-weight:600;color:inherit;background:#22303d;border:0;border-radius:12px;
+  min-height:44px;padding:0 12px;white-space:nowrap;touch-action:manipulation;cursor:pointer}
+button:disabled{opacity:.35}
+.primary{background:#4cc3ff;color:#05202e}
+#stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}
+canvas{display:none;touch-action:none;-webkit-touch-callout:none}
+#empty{text-align:center;padding:24px;line-height:1.8}
+#empty p{font-size:14px;opacity:.75;margin-bottom:16px}
+#empty button{min-height:56px;padding:0 28px;font-size:17px}
+#tools{flex:none;padding:8px 10px 10px;display:flex;flex-direction:column;gap:8px}
+.row{display:grid;gap:6px;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+.row button{padding:0 2px}
+.mode[aria-pressed="true"]{background:#eaf4fb;color:#0f1720}
+label{display:flex;align-items:center;gap:10px;font-size:13px;min-height:32px}
+input[type=range]{flex:1;min-width:0;height:32px;accent-color:#4cc3ff}
+#result{position:fixed;inset:0;background:rgba(5,10,15,.95);display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;z-index:5}
+#result img{max-width:100%;max-height:70%;min-height:0;-webkit-touch-callout:default;-webkit-user-select:auto;user-select:auto}
+@media (orientation:landscape) and (max-height:500px){
+  #app{flex-direction:row}header{flex-direction:column;justify-content:flex-start;width:110px}
+  h1{white-space:normal;font-size:12px}#tools{width:240px;justify-content:center;overflow-y:auto}
+  #tools .row:last-child{grid-auto-flow:row;grid-template-columns:1fr 1fr}
+}
+@media (max-width:360px){
+  .row button{font-size:12px}h1{font-size:13px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>💧冷や汗ジェネレーター</h1>
+    <button id="pick">画像を変更</button>
+  </header>
+  <main id="stage">
+    <div id="empty">
+      <p>画像を選んで、指でなぞると<br>冷や汗がかかります<br><small>画像は端末の中だけで処理されます</small></p>
+      <button class="primary" id="pick2">画像を選ぶ</button>
+    </div>
+    <canvas id="view"></canvas>
+  </main>
+  <div id="tools">
+    <div class="row">
+      <button class="mode" data-mode="spray" aria-pressed="true">💧水滴</button>
+      <button class="mode" data-mode="drip" aria-pressed="false">💦たれ汗</button>
+      <button class="mode" data-mode="erase" aria-pressed="false">🧽消す</button>
+    </div>
+    <label>大きさ<input type="range" id="size" min="1" max="100" value="40"></label>
+    <div class="row">
+      <button id="auto">おまかせ</button>
+      <button id="undo">戻る</button>
+      <button id="clear">全消し</button>
+      <button id="save" class="primary">保存・共有</button>
+    </div>
+  </div>
+</div>
+<div id="result">
+  <p>画像を長押しでも保存できます</p>
+  <img id="out" alt="完成した画像">
+  <a id="dl" download="hiyaase.jpg"><button class="primary">ダウンロード</button></a>
+  <button id="close">閉じる</button>
+</div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const view = $("view"), stage = $("stage");
+const gl = view.getContext("webgl", {alpha:false, antialias:false});
+const MAX_DROPS = 2500;
+let source = null, drops = [], history = [], mode = "spray", blob = null, blobTimer = 0, version = 0;
+
+/* ---------- WebGL ---------- */
+const VS = `
+attribute vec2 a;
+uniform vec2 res, center, radius;
+uniform float full;
+varying vec2 p, px;
+void main(){
+  p = a * 1.6;
+  px = full > .5 ? (a*.5+.5)*res : center + p*radius;
+  vec2 c = px/res*2.0-1.0;
+  gl_Position = vec4(c.x, -c.y, 0, 1);
+}`;
+const FS = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D tex;
+uniform vec2 res, center, radius;
+uniform float full, seed, drip;
+varying vec2 p, px;
+
+float dist(vec2 q){
+  if(drip > .5){ q.x /= mix(.22, 1.0, smoothstep(-1.0, .55, q.y)); }
+  float a = atan(q.y, q.x + .00001);
+  float wob = 1.0 + .045*sin(a*2.0+seed) + .025*sin(a*3.0+seed*2.3);
+  return length(q)/wob;
+}
+void main(){
+  if(full > .5){ gl_FragColor = texture2D(tex, px/res); return; }
+  float d = dist(p);
+  float aa = clamp(1.4/min(radius.x, radius.y), .02, .5);
+  float inside = 1.0 - smoothstep(1.0-aa, 1.0, d);
+
+  /* 下に落ちる影 */
+  float ds = dist(p - vec2(.10, .20));
+  float shadow = .34 * (1.0 - smoothstep(.75, 1.3, ds));
+
+  float dd = min(d, 1.0);
+  /* 凸レンズ: 背景が反転・拡大して見える */
+  vec2 uv = (px - p*radius*(.25 + .75*dd*dd)) / res;
+  vec3 col = texture2D(tex, clamp(uv, 0.0, 1.0)).rgb;
+  col = (col - .5)*1.1 + .5;
+
+  /* 光は左上: 上の縁は暗く、下側に光が集まる */
+  float rim = smoothstep(.55, 1.0, dd);
+  col *= 1.0 - rim*clamp(.34 - .30*p.y - .10*p.x, 0.0, .65);
+  float caustic = smoothstep(.0, .75, dot(p, vec2(.35, .8))) * (1.0 - smoothstep(.7, 1.0, dd));
+  col += caustic * .30;
+
+  /* ハイライト */
+  float spec = 1.0 - smoothstep(.08, .24, length((p - vec2(-.32, -.42))*vec2(1.0, 1.35)));
+  float spec2 = 1.0 - smoothstep(.02, .10, length(p - vec2(.34, .50)));
+  col = mix(col, vec3(1.0), clamp(spec*.95 + spec2*.45, 0.0, 1.0));
+
+  float alpha = inside + (1.0-inside)*shadow;
+  gl_FragColor = vec4(col*inside/max(alpha, .001), alpha);
+}`;
+
+let U = {};
+function initGL(){
+  const prog = gl.createProgram();
+  for(const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]){
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    gl.attachShader(prog, s);
+  }
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const a = gl.getAttribLocation(prog, "a");
+  gl.enableVertexAttribArray(a);
+  gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+  for(const n of ["res","center","radius","full","seed","drip"]) U[n] = gl.getUniformLocation(prog, n);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+function upload(){
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for(const [k,v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+                      [gl.TEXTURE_MIN_FILTER, gl.LINEAR],[gl.TEXTURE_MAG_FILTER, gl.LINEAR]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+}
+
+function render(){
+  if(!source) return;
+  gl.viewport(0, 0, view.width, view.height);
+  gl.uniform2f(U.res, view.width, view.height);
+  gl.disable(gl.BLEND);
+  gl.uniform1f(U.full, 1);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.enable(gl.BLEND);
+  gl.uniform1f(U.full, 0);
+  for(const d of drops){
+    gl.uniform2f(U.center, d.x, d.y);
+    gl.uniform2f(U.radius, d.rx, d.ry);
+    gl.uniform1f(U.seed, d.s);
+    gl.uniform1f(U.drip, d.drip);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+let queued = false;
+function draw(){
+  if(queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; render(); });
+}
+
+/* ---------- 水滴 ---------- */
+const unit = () => Math.min(view.width, view.height);
+const brush = () => unit() * (.008 + $("size").value/100 * .045);   // 大粒の半径
+
+function add(x, y, r, drip){
+  if(drops.length >= MAX_DROPS || x < 0 || y < 0 || x > view.width || y > view.height) return false;
+  r = Math.max(r, 2);
+  for(const d of drops) if(Math.hypot(d.x-x, d.y-y) < (d.rx + r)*.85) return false; // 重なり防止
+  drops.push({x, y, rx: drip ? r*.85 : r, ry: drip ? r*1.7 : r*(1 + Math.random()*.15), s: Math.random()*6.28, drip: drip?1:0});
+  return true;
+}
+function scatter(x, y, spread, count, base){
+  for(let i = 0; i < count; i++){
+    const a = Math.random()*6.283, l = Math.sqrt(Math.random())*spread;
+    add(x + Math.cos(a)*l, y + Math.sin(a)*l, base*(.14 + Math.pow(Math.random(), 3)*.8), false);
+  }
+}
+function stamp(x, y, first){
+  const r = brush();
+  if(mode === "erase"){
+    const R = r*2.2;
+    drops = drops.filter(d => Math.hypot(d.x-x, d.y-y) > R + d.rx*.5);
+  } else if(mode === "drip"){
+    add(x, y, r*(1 + Math.random()*.25), true);
+    for(let i = 1; i < 4; i++)  // 上に残る小さな跡
+      add(x + (Math.random()-.5)*r*.4, y - r*(1.8 + i*.9), r*(.32 - i*.06), false);
+  } else {
+    if(first) add(x, y, r*(.85 + Math.random()*.3), false);
+    scatter(x, y, r*3, 7, r);
+  }
+}
+
+/* ---------- 操作 ---------- */
+function pos(e){
+  const b = view.getBoundingClientRect();
+  return {x:(e.clientX-b.left)/b.width*view.width, y:(e.clientY-b.top)/b.height*view.height};
+}
+let active = null, last = null;
+const snapshot = () => { history.push(drops.slice()); if(history.length > 40) history.shift(); };
+view.addEventListener("pointerdown", e => {
+  if(active !== null) return;
+  active = e.pointerId; view.setPointerCapture(active);
+  snapshot(); last = pos(e); stamp(last.x, last.y, true); changed();
+});
+view.addEventListener("pointermove", e => {
+  if(e.pointerId !== active) return;
+  const p = pos(e), gap = brush() * (mode === "drip" ? 4 : mode === "erase" ? .6 : 1.5);
+  let dist = Math.hypot(p.x-last.x, p.y-last.y);
+  while(dist >= gap){
+    last = {x: last.x + (p.x-last.x)*gap/dist, y: last.y + (p.y-last.y)*gap/dist};
+    stamp(last.x, last.y, false);
+    dist -= gap;
+    changed();
+  }
+});
+for(const t of ["pointerup","pointercancel","lostpointercapture"])
+  view.addEventListener(t, e => { if(e.pointerId === active){ active = null; prepare(); } });
+
+document.querySelectorAll(".mode").forEach(b => b.onclick = () => {
+  mode = b.dataset.mode;
+  document.querySelectorAll(".mode").forEach(x => x.setAttribute("aria-pressed", x === b));
+});
+$("auto").onclick = () => {
+  snapshot();
+  const w = view.width, h = view.height, r = brush();
+  for(let i = 0; i < 26; i++) add(w*(.12 + Math.random()*.76), h*(.08 + Math.random()*.72), r*(.6 + Math.random()*.6), i < 4);
+  for(let i = 0; i < 60; i++) scatter(w*(.08 + Math.random()*.84), h*(.05 + Math.random()*.85), r*3, 7, r*.8);
+  changed(); prepare();
+};
+$("undo").onclick = () => { if(history.length){ drops = history.pop(); changed(); prepare(); } };
+$("clear").onclick = () => { if(drops.length){ snapshot(); drops = []; changed(); prepare(); } };
+
+function changed(){ version++; blob = null; draw(); buttons(); }
+function buttons(){
+  for(const id of ["auto","save","size"]) $(id).disabled = !source;
+  $("undo").disabled = !history.length;
+  $("clear").disabled = !drops.length;
+  $("pick").style.visibility = source ? "visible" : "hidden";
+}
+
+/* ---------- 画像の読み込み ---------- */
+$("pick").onclick = $("pick2").onclick = () => $("file").click();
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  $("file").value = "";
+  if(!f) return;
+  const url = URL.createObjectURL(f), img = new Image();
+  img.onload = () => {
+    const max = Math.min(2048, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+    const k = Math.min(1, max/Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth*k); c.height = Math.round(img.naturalHeight*k);
+    const x = c.getContext("2d");
+    x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height);
+    x.drawImage(img, 0, 0, c.width, c.height);
+    URL.revokeObjectURL(url);
+    source = c; view.width = c.width; view.height = c.height;
+    drops = []; history = [];
+    $("empty").style.display = "none"; view.style.display = "block";
+    fit(); upload(); changed(); prepare();
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); alert("この画像は読み込めませんでした"); };
+  img.src = url;
+};
+function fit(){
+  if(!source) return;
+  const k = Math.min((stage.clientWidth-16)/view.width, (stage.clientHeight-4)/view.height);
+  view.style.width = view.width*k + "px";
+  view.style.height = view.height*k + "px";
+}
+new ResizeObserver(fit).observe(stage);
+
+/* ---------- 保存・共有 ---------- */
+const toBlob = () => new Promise(ok => { render(); view.toBlob(ok, "image/jpeg", .92); });
+function prepare(){  // 共有ボタンですぐ開けるように先に作っておく
+  clearTimeout(blobTimer);
+  blobTimer = setTimeout(async () => {
+    const v = version, b = await toBlob();
+    if(v === version) blob = b;
+  }, 150);
+}
+$("save").onclick = async () => {
+  const b = blob || await toBlob();
+  const file = new File([b], "hiyaase.jpg", {type:"image/jpeg"});
+  if(navigator.canShare && navigator.canShare({files:[file]})){
+    try{ await navigator.share({files:[file]}); return; }
+    catch(e){ if(e.name === "AbortError") return; }
+  }
+  URL.revokeObjectURL($("dl").href);
+  $("out").src = $("dl").href = URL.createObjectURL(b);
+  $("result").style.display = "flex";
+};
+$("close").onclick = () => $("result").style.display = "none";
+
+view.addEventListener("webglcontextlost", e => e.preventDefault());
+view.addEventListener("webglcontextrestored", () => { initGL(); if(source){ upload(); draw(); } });
+
+if(gl) initGL();
+else $("empty").innerHTML = "<p>このブラウザでは表示できません。<br>SafariかChromeで開いてください。</p>";
+buttons();
+</script>
+</body>
+</html>
